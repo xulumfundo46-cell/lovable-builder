@@ -478,7 +478,7 @@ private fun callGeminiWithMemory(apiKey: String, history: List<ChatMessage>): St
         .post(payload.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    geminiHttpClient.newCall(request).execute().use { response ->
+    return geminiHttpClient.newCall(request).execute().use { response ->
         val body = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
             throw IOException("Gemini request failed (HTTP ${response.code})")
