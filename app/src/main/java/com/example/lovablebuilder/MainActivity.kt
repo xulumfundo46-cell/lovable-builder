@@ -361,7 +361,7 @@ private fun generateHtmlFromAi(
         .post(payload.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    client.newCall(request).execute().use { response ->
+    return client.newCall(request).execute().use { response ->
         val bodyString = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
             throw RuntimeException("HTTP ${response.code}:$bodyString")
