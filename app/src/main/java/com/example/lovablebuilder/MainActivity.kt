@@ -1,21 +1,36 @@
 package com.example.lovablebuilder
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -28,16 +43,51 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+private enum class ViewTab { Chat, Preview, Code }
+
+private data class ChatMessage(
+    val role: String, // "user" or "assistant"
+    val text: String
+)
+
 class MainActivity : ComponentActivity() {
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            MaterialTheme {
-                AppBuilderScreen()
+
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.getDefault()
+                ttsReady = true
             }
         }
+
+        setContent {
+            MaterialTheme {
+                AppBuilderScreen(
+                    onSpeak = { text ->
+                        if (ttsReady && text.isNotBlank()) {
+                            val clean = text.substringBefore("```HTML_START```").trim().take(600)
+                            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "reply_tts")
+                        }
+                    },
+                    onStopSpeak = { tts?.stop() }
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        super.onDestroy()
     }
 }
 
@@ -55,84 +105,177 @@ private val defaultHtml = """
 </head>
 <body>
   <div class="card">
-    <h2>Live Preview Ready</h2>
-    <p>Local fallback mode is active (no API key needed). Try "pomodoro timer", "counter", or "todo list".</p>
+    <h2>Ready to Build</h2>
+    <p>Add a Gemini API key in Key to chat live, or test prompts offline with Local Mock.</p>
   </div>
 </body>
 </html>
 """.trimIndent()
 
+@OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun AppBuilderScreen() {
+fun AppBuilderScreen(
+    onSpeak: (String) -> Unit,
+    onStopSpeak: () -> Unit
+) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("lovable_prefs", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
+
+    var apiKey by remember { mutableStateOf(prefs.getString("gemini_api_key", "") ?: "") }
+    var draftKey by remember { mutableStateOf(apiKey) }
+    var showKeySheet by remember { mutableStateOf(false) }
+
+    var speakEnabled by remember { mutableStateOf(true) }
+    var activeTab by remember { mutableStateOf(ViewTab.Preview) }
     var prompt by remember { mutableStateOf("") }
     var generatedHtml by remember { mutableStateOf(defaultHtml) }
     var isLoading by remember { mutableStateOf(false) }
-    var showCode by remember { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf("Mode: Local Mock (no API key)") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0F172A))) {
+    val messages = remember {
+        mutableStateListOf(
+            ChatMessage(
+                "assistant",
+                "Hey! Ask me to build an app or answer a question. Tap Key to add a Gemini API key, or try a local prompt like \"pomodoro timer\"."
+            )
+        )
+    }
 
+    val modeLabel = if (apiKey.isBlank()) {
+        "Local Mock (no API key)"
+    } else {
+        "Live Gemini (gemini-2.5-flash)"
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0F172A))) {
+        // Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF1E293B))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Lovable-Style Builder",
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = statusBanner,
-                    color = Color(0xFF94A3B8),
-                    fontSize = 11.sp
-                )
+                Text("Builder", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(modeLabel, color = Color(0xFF94A3B8), fontSize = 11.sp)
             }
-            TextButton(onClick = { showCode = !showCode }) {
-                Text(if (showCode) "Show Preview" else "View Code", color = Color(0xFF38BDF8))
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(onClick = {
+                    speakEnabled = !speakEnabled
+                    if (!speakEnabled) onStopSpeak()
+                }) {
+                    Text(if (speakEnabled) "Voice On" else "Muted", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                }
+                TextButton(onClick = {
+                    draftKey = apiKey
+                    showKeySheet = true
+                }) {
+                    Text("Key", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                }
+                TextButton(onClick = { copyHtmlToClipboard(context, generatedHtml) }) {
+                    Text("Copy", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        val name = saveHtmlToDownloads(context, generatedHtml)
+                        Toast.makeText(
+                            context,
+                            if (name != null) "Saved Downloads/$name" else "Save failed",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }) {
+                    Text("Save", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                }
             }
         }
 
+        // Tabs
+        TabRow(
+            selectedTabIndex = activeTab.ordinal,
+            containerColor = Color(0xFF1E293B),
+            contentColor = Color(0xFF38BDF8)
+        ) {
+            ViewTab.entries.forEach { tab ->
+                Tab(
+                    selected = activeTab == tab,
+                    onClick = { activeTab = tab },
+                    text = { Text(tab.name) }
+                )
+            }
+        }
+
+        // Content area
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (showCode) {
-                Text(
-                    text = generatedHtml,
-                    color = Color(0xFFE2E8F0),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xFF020617))
-                        .verticalScroll(rememberScrollState())
-                        .padding(12.dp)
-                )
-            } else {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { context ->
-                        WebView(context).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            webViewClient = WebViewClient()
-                            webChromeClient = WebChromeClient()
+            when (activeTab) {
+                ViewTab.Chat -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(messages) { msg ->
+                            val isUser = msg.role == "user"
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
+                            ) {
+                                Surface(
+                                    color = if (isUser) Color(0xFF0284C7) else Color(0xFF1E293B),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.widthIn(max = 320.dp)
+                                ) {
+                                    Text(
+                                        text = msg.text,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
                         }
-                    },
-                    update = { webView ->
-                        webView.loadDataWithBaseURL(
-                            "https://localhost/",
-                            generatedHtml,
-                            "text/html",
-                            "UTF-8",
-                            null
-                        )
                     }
-                )
+                }
+
+                ViewTab.Preview -> {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                webViewClient = WebViewClient()
+                                webChromeClient = WebChromeClient()
+                            }
+                        },
+                        update = { webView ->
+                            webView.loadDataWithBaseURL(
+                                "https://localhost/",
+                                generatedHtml,
+                                "text/html",
+                                "UTF-8",
+                                null
+                            )
+                        }
+                    )
+                }
+
+                ViewTab.Code -> {
+                    Text(
+                        text = generatedHtml,
+                        color = Color(0xFFE2E8F0),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF020617))
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
             }
         }
 
@@ -145,17 +288,19 @@ fun AppBuilderScreen() {
             )
         }
 
+        // Prompt bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF1E293B))
                 .padding(8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedTextField(
                 value = prompt,
                 onValueChange = { prompt = it },
-                placeholder = { Text("Describe the app to build...") },
+                placeholder = { Text("Ask or describe an app...") },
                 modifier = Modifier.weight(1f),
                 maxLines = 3,
                 colors = OutlinedTextFieldDefaults.colors(
@@ -169,17 +314,41 @@ fun AppBuilderScreen() {
             Button(
                 enabled = prompt.isNotBlank() && !isLoading,
                 onClick = {
-                    val currentPrompt = prompt.trim()
-                    isLoading = true
+                    val userText = prompt.trim()
+                    prompt = ""
                     errorMessage = null
+                    isLoading = true
+                    messages.add(ChatMessage("user", userText))
+
+                    val historySnapshot = messages.toList()
+                    val currentKey = apiKey
+
                     scope.launch {
                         try {
-                            val result = buildAppHtml(currentPrompt)
-                            generatedHtml = result.html
-                            statusBanner = result.modeLabel
-                            showCode = false
+                            val reply = withContext(Dispatchers.IO) {
+                                if (currentKey.isBlank()) {
+                                    val html = generateLocalTemplate(userText)
+                                    "Built a local template for \"$userText\".\n```HTML_START```\n$html\n```HTML_END```"
+                                } else {
+                                    callGeminiWithMemory(currentKey, historySnapshot)
+                                }
+                            }
+
+                            val extractedHtml = extractHtmlBlock(reply)
+                            val spokenReply = reply.substringBefore("```HTML_START```").trim()
+                                .ifBlank { "Updated the preview." }
+
+                            messages.add(ChatMessage("assistant", spokenReply))
+                            if (extractedHtml != null) {
+                                generatedHtml = extractedHtml
+                                activeTab = ViewTab.Preview
+                            } else {
+                                activeTab = ViewTab.Chat
+                            }
+                            if (speakEnabled) onSpeak(spokenReply)
                         } catch (e: Exception) {
-                            errorMessage = "Error: ${e.localizedMessage}"
+                            errorMessage = e.localizedMessage ?: "Request failed"
+                            activeTab = ViewTab.Chat
                         } finally {
                             isLoading = false
                         }
@@ -194,189 +363,171 @@ fun AppBuilderScreen() {
                         strokeWidth = 2.dp
                     )
                 } else {
-                    Text("Build")
+                    Text("Send")
                 }
+            }
+        }
+    }
+
+    if (showKeySheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showKeySheet = false },
+            containerColor = Color(0xFF1E293B)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Gemini API Key", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Stored locally on this device only. Leave blank to stay in Local Mock mode.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = draftKey,
+                    onValueChange = { draftKey = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    placeholder = { Text("AIza...") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        apiKey = draftKey.trim()
+                        prefs.edit().putString("gemini_api_key", apiKey).apply()
+                        showKeySheet = false
+                        Toast.makeText(context, "Saved API key", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Save Key")
+                    }
+                    OutlinedButton(onClick = {
+                        draftKey = ""
+                        apiKey = ""
+                        prefs.edit().remove("gemini_api_key").apply()
+                        showKeySheet = false
+                    }) {
+                        Text("Clear")
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
             }
         }
     }
 }
 
-private data class BuildResult(val html: String, val modeLabel: String)
+private fun extractHtmlBlock(text: String): String? {
+    val markerMatch = Regex("```HTML_START```\\s*([\\s\\S]*?)\\s*```HTML_END```").find(text)
+    if (markerMatch != null) return markerMatch.groupValues[1].trim()
 
-private suspend fun buildAppHtml(userPrompt: String): BuildResult = withContext(Dispatchers.IO) {
-    val apiUrl = "https://api.openai.com/v1/chat/completions"
-    val apiKey = "YOUR_API_KEY_HERE"
-    val model = "gpt-4o-mini"
-
-    if (apiKey.isBlank() || apiKey == "YOUR_API_KEY_HERE") {
-        return@withContext BuildResult(
-            html = generateLocalTemplate(userPrompt),
-            modeLabel = "Mode: Local Mock (no API key)"
-        )
-    }
-
-    val html = generateHtmlFromAi(userPrompt, apiUrl, apiKey, model)
-    BuildResult(html = html, modeLabel = "Mode: Live AI ($model)")
+    val fenceMatch = Regex("```html\\s*([\\s\\S]*?)\\s*```", RegexOption.IGNORE_CASE).find(text)
+    return fenceMatch?.groupValues?.get(1)?.trim()
 }
 
-private fun generateLocalTemplate(userPrompt: String): String {
-    val q = userPrompt.lowercase()
-    val escapedPrompt = userPrompt
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-
-    return when {
-        "timer" in q || "pomodoro" in q -> """
-            <!DOCTYPE html>
-            <html>
-            <head>
-              <meta name="viewport" content="width=device-width, initial-scale=1.0">
-              <style>
-                body { font-family: sans-serif; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column;
-                       align-items: center; justify-content: center; height: 100vh; margin: 0; gap: 16px; }
-                #time { font-size: 56px; font-weight: bold; color: #38bdf8; }
-                button { padding: 12px 20px; border: 0; border-radius: 10px; font-size: 16px; background: #0284c7; color: white; }
-                .prompt { color: #94a3b8; font-size: 12px; max-width: 320px; text-align: center; }
-              </style>
-            </head>
-            <body>
-              <div id="time">25:00</div>
-              <div>
-                <button onclick="start()">Start</button>
-                <button onclick="reset()">Reset</button>
-              </div>
-              <div class="prompt">Template for: $escapedPrompt</div>
-              <script>
-                let sec = 1500, iv = null;
-                const render = () => {
-                  const m = String(Math.floor(sec / 60)).padStart(2, '0');
-                  const s = String(sec % 60).padStart(2, '0');
-                  document.getElementById('time').textContent = m + ':' + s;
-                };
-                function start() {
-                  if (iv) return;
-                  iv = setInterval(() => { if (sec > 0) { sec--; render(); } }, 1000);
-                }
-                function reset() { clearInterval(iv); iv = null; sec = 1500; render(); }
-              </script>
-            </body>
-            </html>
-        """.trimIndent()
-
-        "todo" in q || "task" in q || "notes" in q -> """
-            <!DOCTYPE html>
-            <html>
-            <head>
-              <meta name="viewport" content="width=device-width, initial-scale=1.0">
-              <style>
-                body { font-family: sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
-                .row { display: flex; gap: 8px; margin-bottom: 16px; }
-                input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: white; }
-                button { padding: 10px 16px; border-radius: 8px; border: 0; background: #38bdf8; color: #0f172a; font-weight: bold; }
-                li { background: #1e293b; margin-bottom: 8px; padding: 10px 12px; border-radius: 8px; list-style: none; }
-                ul { padding: 0; margin: 0; }
-              </style>
-            </head>
-            <body>
-              <h2>Quick Tasks</h2>
-              <div class="row">
-                <input id="inp" placeholder="Add item..." />
-                <button onclick="add()">Add</button>
-              </div>
-              <ul id="list"></ul>
-              <script>
-                function add() {
-                  const inp = document.getElementById('inp');
-                  if (!inp.value.trim()) return;
-                  const li = document.createElement('li');
-                  li.textContent = inp.value.trim();
-                  li.onclick = () => li.remove();
-                  document.getElementById('list').prepend(li);
-                  inp.value = '';
-                }
-              </script>
-            </body>
-            </html>
-        """.trimIndent()
-
-        else -> """
-            <!DOCTYPE html>
-            <html>
-            <head>
-              <meta name="viewport" content="width=device-width, initial-scale=1.0">
-              <style>
-                body { font-family: sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center;
-                       justify-content: center; height: 100vh; margin: 0; padding: 20px; }
-                .box { background: #1e293b; padding: 24px; border-radius: 16px; max-width: 360px; width: 100%; text-align: center; }
-                #count { font-size: 48px; margin: 16px 0; color: #38bdf8; }
-                button { padding: 12px 24px; border: 0; border-radius: 10px; background: #38bdf8; color: #0f172a; font-weight: bold; font-size: 16px; }
-              </style>
-            </head>
-            <body>
-              <div class="box">
-                <h3>Generated Preview</h3>
-                <p style="color:#cbd5e1;font-size:14px;">$escapedPrompt</p>
-                <div id="count">0</div>
-                <button onclick="document.getElementById('count').textContent = Number(document.getElementById('count').textContent) + 1">Tap Counter</button>
-              </div>
-            </body>
-            </html>
-        """.trimIndent()
-    }
-}
-
-private fun generateHtmlFromAi(
-    userPrompt: String,
-    apiUrl: String,
-    apiKey: String,
-    model: String
-): String {
+private fun callGeminiWithMemory(apiKey: String, history: List<ChatMessage>): String {
     val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    val messages = JSONArray().apply {
-        put(
+    val contents = JSONArray()
+    history.takeLast(12).forEach { msg ->
+        val role = if (msg.role == "user") "user" else "model"
+        contents.put(
             JSONObject()
-                .put("role", "system")
-                .put(
-                    "content",
-                    "You are an expert mobile web developer. Return ONLY a single self-contained HTML file with inline CSS and JavaScript. Do not wrap the response in markdown code fences or include explanations."
-                )
+                .put("role", role)
+                .put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
         )
-        put(JSONObject().put("role", "user").put("content", userPrompt))
     }
 
-    val payload = JSONObject()
-        .put("model", model)
-        .put("messages", messages)
-        .put("temperature", 0.3)
+    val systemInstruction = JSONObject().put(
+        "parts",
+        JSONArray().put(
+            JSONObject().put(
+                "text",
+                "You are a helpful AI assistant and mobile web app builder. Reply conversationally and concisely. When the user asks to build or change a UI/app, include a single self-contained HTML document wrapped strictly between ```HTML_START``` and ```HTML_END```."
+            )
+        )
+    )
 
+    val payload = JSONObject()
+        .put("system_instruction", systemInstruction)
+        .put("contents", contents)
+
+    val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
     val request = Request.Builder()
-        .url(apiUrl)
-        .addHeader("Authorization", "Bearer $apiKey")
+        .url(url)
         .addHeader("Content-Type", "application/json")
         .post(payload.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    return client.newCall(request).execute().use { response ->
-        val bodyString = response.body?.string().orEmpty()
+    client.newCall(request).execute().use { response ->
+        val body = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
-            throw RuntimeException("HTTP ${response.code}:$bodyString")
+            throw RuntimeException("Gemini HTTP ${response.code}: $body")
         }
-        val json = JSONObject(bodyString)
-        val rawContent = json
-            .getJSONArray("choices")
+        val json = JSONObject(body)
+        json.getJSONArray("candidates")
             .getJSONObject(0)
-            .getJSONObject("message")
-            .getString("content")
+            .getJSONObject("content")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+    }
+}
 
-        rawContent
-            .replace(Regex("^```html\\s*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("^```\\s*"), "")
-            .replace(Regex("\\s*```$"), "")
-            .trim()
+private fun copyHtmlToClipboard(context: Context, html: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText("Generated HTML", html))
+    Toast.makeText(context, "HTML copied", Toast.LENGTH_SHORT).show()
+}
+
+private suspend fun saveHtmlToDownloads(context: Context, html: String): String? =
+    withContext(Dispatchers.IO) {
+        val fileName = "lovable_app_${System.currentTimeMillis()}.html"
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/html")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return@withContext null
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return@withContext null
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                fileName
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dir.exists()) dir.mkdirs()
+                File(dir, fileName).outputStream().use { it.write(bytes) }
+                fileName
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+private fun generateLocalTemplate(userPrompt: String): String {
+    val q = userPrompt.lowercase()
+    val escaped = userPrompt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return when {
+        "timer" in q || "pomodoro" in q -> """
+            <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;gap:16px}#t{font-size:56px;color:#38bdf8}button{padding:12px 20px;border:0;border-radius:10px;background:#0284c7;color:#fff}</style></head>
+            <body><div id="t">25:00</div><div><button onclick="go()">Start</button><button onclick="rst()">Reset</button></div><p>$escaped</p>
+            <script>let s=1500,iv=null;const r=()=>t.textContent=String(s/60|0).padStart(2,'0')+':'+String(s%60).padStart(2,'0');function go(){if(!iv)iv=setInterval(()=>{if(s>0){s--;r()}},1000)}function rst(){clearInterval(iv);iv=null;s=1500;r()}</script></body></html>
+        """.trimIndent()
+        else -> """
+            <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;padding:20px}.box{background:#1e293b;padding:24px;border-radius:16px;text-align:center}#c{font-size:48px;color:#38bdf8;margin:16px 0}button{padding:12px 24px;border:0;border-radius:10px;background:#38bdf8;color:#0f172a;font-weight:bold}</style></head>
+            <body><div class="box"><h3>$escaped</h3><div id="c">0</div><button onclick="c.textContent=+c.textContent+1">Tap</button></div></body></html>
+        """.trimIndent()
     }
 }
