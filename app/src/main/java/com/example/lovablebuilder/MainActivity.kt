@@ -11,6 +11,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -44,11 +46,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 private enum class ViewTab { Chat, Preview, Code }
+
+private val geminiHttpClient = OkHttpClient.Builder()
+    .connectTimeout(30, TimeUnit.SECONDS)
+    .readTimeout(60, TimeUnit.SECONDS)
+    .build()
 
 private data class ChatMessage(
     val role: String, // "user" or "assistant"
@@ -247,7 +254,21 @@ fun AppBuilderScreen(
                             WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
-                                webViewClient = WebViewClient()
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    settings.safeBrowsingEnabled = true
+                                }
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest
+                                    ): Boolean {
+                                        val url = request.url
+                                        return url.scheme != "https" || url.host != "localhost"
+                                    }
+                                }
                                 webChromeClient = WebChromeClient()
                             }
                         },
@@ -425,11 +446,6 @@ private fun extractHtmlBlock(text: String): String? {
 }
 
 private fun callGeminiWithMemory(apiKey: String, history: List<ChatMessage>): String {
-    val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
-
     val contents = JSONArray()
     history.takeLast(12).forEach { msg ->
         val role = if (msg.role == "user") "user" else "model"
@@ -454,25 +470,32 @@ private fun callGeminiWithMemory(apiKey: String, history: List<ChatMessage>): St
         .put("system_instruction", systemInstruction)
         .put("contents", contents)
 
-    val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+    val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     val request = Request.Builder()
         .url(url)
         .addHeader("Content-Type", "application/json")
+        .addHeader("x-goog-api-key", apiKey)
         .post(payload.toString().toRequestBody("application/json".toMediaType()))
         .build()
 
-    client.newCall(request).execute().use { response ->
+    geminiHttpClient.newCall(request).execute().use { response ->
         val body = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
-            throw RuntimeException("Gemini HTTP ${response.code}: $body")
+            throw IOException("Gemini request failed (HTTP ${response.code})")
         }
         val json = JSONObject(body)
-        json.getJSONArray("candidates")
-            .getJSONObject(0)
-            .getJSONObject("content")
-            .getJSONArray("parts")
-            .getJSONObject(0)
-            .getString("text")
+        val parts = json.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?: throw IOException("Gemini returned no response text")
+        val text = (0 until parts.length())
+            .mapNotNull { index -> parts.optJSONObject(index)?.optString("text")?.takeIf(String::isNotBlank) }
+            .joinToString("\n")
+        if (text.isBlank()) {
+            throw IOException("Gemini returned no response text")
+        }
+        text
     }
 }
 
